@@ -28,7 +28,7 @@ const LOGO_HEIGHT = 60; // pixels in the 1920-tall output video
 
 /** Returns absolute path to the logo file based on variant */
 function getLogoPath(variant) {
-  const pub = path.join(__dirname, '..', 'client', 'public');
+  const pub = path.join(__dirname, '..', 'public');
   return variant === 'white'
     ? path.join(pub, 'kick-logo1.png')
     : path.join(pub, 'kick-logo.png'); // default: green
@@ -436,14 +436,21 @@ async function processVideo(videoPath, streamName, outDir, config, onProgress, p
     }
 
     // ── Save job metadata (for clip editor / regeneration) ─────────────────
-    const meta = {
-      jobId,
-      streamName,
-      createdAt: new Date().toISOString(),
-      config,
-      segments: metaSegments,
-    };
-    fs.writeFileSync(path.join(outDir, `${jobId}-meta.json`), JSON.stringify(meta, null, 2));
+    try {
+      // Strip any non-serializable or circular values from config before writing
+      const safeConfig = JSON.parse(JSON.stringify(config));
+      const meta = {
+        jobId,
+        streamName,
+        createdAt: new Date().toISOString(),
+        config: safeConfig,
+        segments: metaSegments,
+      };
+      fs.writeFileSync(path.join(outDir, `${jobId}-meta.json`), JSON.stringify(meta, null, 2));
+    } catch (metaErr) {
+      console.warn('⚠️  No se pudo guardar metadata del job:', metaErr.message);
+      // Non-fatal — clips are already rendered, just log and continue
+    }
 
     onProgress({
       type: 'complete',

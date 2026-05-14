@@ -3,11 +3,18 @@
  * Auto-detection of "best moments" in raw stream videos using FFmpeg.
  *
  * Pipeline:
- *  1. Audio RMS analysis (1-second buckets) → find peaks above (avg + Xdb)
- *  2. Scene change detection (scdet)        → find abrupt visual cuts
+ *  1. Audio RMS analysis (1-second buckets) → peaks, sustained highs, variance bursts
+ *  2. Scene change detection (scdet)        → abrupt visual cuts
  *  3. Combine into clip candidates [start, end]
  *  4. Filter (min/max duration), dedup overlaps, sort by score
  *  5. Cap at maxClips, generate thumbnails
+ *
+ * Moment types detected:
+ *  - "Reacción fuerte"   : sudden RMS spike far above baseline (laughs, shouts, hype)
+ *  - "Pico de audio"     : moderate RMS peak above threshold
+ *  - "Energía sostenida" : multi-second window of consistently elevated volume
+ *  - "Momento dinámico"  : high audio variance (animated conversation, storytelling)
+ *  - "Cambio de escena"  : scdet-detected visual cut
  */
 
 const { execFile, spawn } = require('child_process');
@@ -23,8 +30,8 @@ const FFPROBE = 'ffprobe';
 // sceneThreshold: scdet threshold — lower = more cuts detected
 const SENSITIVITY = {
   baja:  { dbThreshold: 16, sceneThreshold: 14 },
-  media: { dbThreshold: 12, sceneThreshold: 10 },
-  alta:  { dbThreshold: 8,  sceneThreshold: 7  },
+  media: { dbThreshold: 11, sceneThreshold: 10 },
+  alta:  { dbThreshold: 7,  sceneThreshold: 6  },
 };
 
 // ─── Shell helpers ────────────────────────────────────────────────────────
@@ -52,17 +59,16 @@ async function getVideoDuration(videoPath) {
 
 /**
  * Runs FFmpeg with astats + ametadata to extract per-second RMS levels.
- * Writes the metadata to a temp file and parses it line-by-line.
- *
  * Returns: [{ time: seconds, rms: dB (negative) }, ...]
  */
 async function analyzeAudioRMS(videoPath, onProgress) {
-  const tmpFile = path.join(os.tmpdir(), `sc-audio-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.txt`);
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `sc-audio-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.txt`
+  );
 
   try {
     await new Promise((resolve, reject) => {
-      // length=1 → 1-second buckets;  reset=1 → reset stats each bucket
-      // ametadata writes "lavfi.astats.Overall.RMS_level=<dB>" lines + "frame:N pts:X pts_time:Y" headers
       const args = [
         '-hide_banner', '-nostats',
         '-i', videoPath,
@@ -74,7 +80,6 @@ async function analyzeAudioRMS(videoPath, onProgress) {
 
       proc.stderr.on('data', (chunk) => {
         stderr += chunk.toString();
-        // Try to parse "time=HH:MM:SS.xx" for progress reporting
         const m = stderr.match(/time=(\d+):(\d+):(\d+\.?\d*)/g);
         if (m && m.length > 0 && onProgress) {
           const last = m[m.length - 1].replace('time=', '');
@@ -84,11 +89,12 @@ async function analyzeAudioRMS(videoPath, onProgress) {
         }
       });
 
-      proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg audio RMS exited ${code}`))));
+      proc.on('close', (code) =>
+        code === 0 ? resolve() : reject(new Error(`ffmpeg audio RMS exited ${code}`))
+      );
       proc.on('error', reject);
     });
 
-    // Parse the metadata file
     const samples = [];
     if (!fs.existsSync(tmpFile)) return samples;
 
@@ -97,13 +103,9 @@ async function analyzeAudioRMS(videoPath, onProgress) {
     let pendingTime = null;
 
     for (const line of lines) {
-      // Headers look like: "frame:0  pts:0  pts_time:0"
       const ht = line.match(/pts_time:(-?\d+\.?\d*)/);
-      if (ht) {
-        pendingTime = parseFloat(ht[1]);
-        continue;
-      }
-      // RMS line: "lavfi.astats.Overall.RMS_level=-23.456789"
+      if (ht) { pendingTime = parseFloat(ht[1]); continue; }
+
       const rm = line.match(/lavfi\.astats\.Overall\.RMS_level=(-?\d+\.?\d*|-?inf)/);
       if (rm && pendingTime != null) {
         const v = rm[1];
@@ -122,10 +124,6 @@ async function analyzeAudioRMS(videoPath, onProgress) {
 
 // ─── 2. Scene change detection ────────────────────────────────────────────
 
-/**
- * Uses scdet filter to find abrupt scene cuts.
- * Returns: [{ time: seconds, score: 0..100 }, ...]
- */
 async function detectSceneChanges(videoPath, threshold = 10) {
   return new Promise((resolve, reject) => {
     const proc = spawn(FFMPEG, [
@@ -138,7 +136,6 @@ async function detectSceneChanges(videoPath, threshold = 10) {
     proc.stderr.on('data', (d) => (stderr += d.toString()));
     proc.on('close', () => {
       const cuts = [];
-      // scdet logs: "[scdet @ 0x...] lavfi.scd.score: 12.345 lavfi.scd.time: 23.456"
       const re = /lavfi\.scd\.score:\s*(-?\d+\.?\d*)\s+lavfi\.scd\.time:\s*(-?\d+\.?\d*)/g;
       let m;
       while ((m = re.exec(stderr)) !== null) {
@@ -150,108 +147,240 @@ async function detectSceneChanges(videoPath, threshold = 10) {
   });
 }
 
-// ─── 3. Build candidate clips ─────────────────────────────────────────────
+// ─── 3. Signal analysis helpers ───────────────────────────────────────────
 
 /**
- * Combines audio peaks + scene cuts into clip candidates.
+ * Rolling-window average over rmsSamples (1-second buckets).
+ */
+function rollingAvg(samples, windowSec) {
+  const half = Math.floor(windowSec / 2);
+  return samples.map((_, i) => {
+    const lo = Math.max(0, i - half);
+    const hi = Math.min(samples.length - 1, i + half);
+    let sum = 0;
+    for (let j = lo; j <= hi; j++) sum += samples[j].rms;
+    return sum / (hi - lo + 1);
+  });
+}
+
+/**
+ * Rolling-window standard deviation of RMS (energy variance detector).
+ */
+function rollingStd(samples, windowSec) {
+  const half = Math.floor(windowSec / 2);
+  return samples.map((_, i) => {
+    const lo = Math.max(0, i - half);
+    const hi = Math.min(samples.length - 1, i + half);
+    const n = hi - lo + 1;
+    let sum = 0, sumSq = 0;
+    for (let j = lo; j <= hi; j++) {
+      sum += samples[j].rms;
+      sumSq += samples[j].rms ** 2;
+    }
+    const mean = sum / n;
+    return Math.sqrt(Math.max(0, sumSq / n - mean ** 2));
+  });
+}
+
+// ─── 4. Build candidate clips ─────────────────────────────────────────────
+
+/**
+ * Combines audio peaks + sustained energy + variance + scene cuts into clip candidates.
  *
  * @param {Array}  rmsSamples   - [{ time, rms }]
  * @param {Array}  sceneCuts    - [{ time, score }]
  * @param {number} duration     - total video duration (seconds)
  * @param {object} opts
- *   dbThreshold {number}  - dB above avg to count as peak
+ *   dbThreshold {number}  - dB above avg to count as a "peak"
  *   minDur      {number}  - min clip duration (seconds)
  *   maxDur      {number}  - max clip duration (seconds)
- *   preRoll     {number}  - seconds to take before peak (default 8)
- *   postRoll    {number}  - seconds to take after peak (default 25)
- *   maxClips    {number|null} - cap on total clips (null = unlimited)
- *
- * @returns {Array<{ start, end, duration, score, reason, peakTime }>}
+ *   maxClips    {number|null}
  */
 function buildCandidates(rmsSamples, sceneCuts, duration, opts) {
   const {
-    dbThreshold = 12,
+    dbThreshold = 11,
     minDur = 8,
     maxDur = 55,
-    preRoll = 8,
-    postRoll = 25,
     maxClips = 35,
   } = opts;
 
-  // ── Compute baseline (avg RMS) ─────────────────────────────────────────
-  let avg = -100;
-  let maxRms = -100;
-  if (rmsSamples.length > 0) {
-    const sum = rmsSamples.reduce((s, x) => s + x.rms, 0);
-    avg = sum / rmsSamples.length;
-    maxRms = Math.max(...rmsSamples.map((s) => s.rms));
-  }
-  const peakLine = avg + dbThreshold;       // RMS above this = peak
-  const reactionLine = avg + dbThreshold + 6; // RMS above this = "fuerte"
+  if (rmsSamples.length === 0) return [];
 
-  // ── Audio peaks → candidates ──────────────────────────────────────────
-  const audioCandidates = [];
-  for (const s of rmsSamples) {
+  // ── Compute statistics ────────────────────────────────────────────────
+  const rmsValues = rmsSamples.map((s) => s.rms);
+  const avg = rmsValues.reduce((a, b) => a + b, 0) / rmsValues.length;
+  const maxRms = Math.max(...rmsValues);
+
+  const peakLine    = avg + dbThreshold;
+  const strongLine  = avg + dbThreshold + 5;  // "Reacción fuerte"
+  const sustainLine = avg + dbThreshold * 0.6; // lower bar for sustained detection
+
+  // Rolling windows for multi-second energy analysis
+  const rolling10 = rollingAvg(rmsSamples, 10);
+  const std5      = rollingStd(rmsSamples, 5);
+
+  // Intensity 0..1 for a given rms value
+  const intensityOf = (rms) =>
+    Math.max(0, Math.min(1, (rms - avg) / Math.max(0.001, maxRms - avg)));
+
+  const all = [];
+
+  // ── A. Single-second peak candidates ────────────────────────────────
+  for (let i = 0; i < rmsSamples.length; i++) {
+    const s = rmsSamples[i];
     if (s.rms < peakLine) continue;
+
+    // Adaptive pre-roll: extend back while energy stays elevated
+    let preRoll = 8;
+    for (let k = i - 1; k >= Math.max(0, i - 20); k--) {
+      if (rmsSamples[k].rms >= sustainLine) preRoll = Math.max(preRoll, i - k + 2);
+      else break;
+    }
+    preRoll = Math.min(preRoll, 15);
+
+    // Adaptive post-roll: extend forward while energy stays elevated
+    let postRoll = 18;
+    for (let k = i + 1; k < Math.min(rmsSamples.length, i + 40); k++) {
+      if (rmsSamples[k].rms >= sustainLine) postRoll = Math.max(postRoll, k - i + 3);
+      else break;
+    }
+    postRoll = Math.min(postRoll, 30);
+
     const start = Math.max(0, s.time - preRoll);
-    const end = Math.min(duration, s.time + postRoll);
-    const intensity = (s.rms - avg) / Math.max(0.001, maxRms - avg); // 0..1
-    audioCandidates.push({
-      start,
-      end,
+    const end   = Math.min(duration, s.time + postRoll);
+
+    all.push({
+      start, end,
       duration: end - start,
-      score: Math.round(intensity * 100),
-      reason: s.rms >= reactionLine ? 'Reacción fuerte' : 'Pico de audio',
+      score: Math.round(intensityOf(s.rms) * 100),
+      reason: s.rms >= strongLine ? 'Reacción fuerte' : 'Pico de audio',
       peakTime: s.time,
     });
   }
 
-  // ── Scene cuts → candidates ──────────────────────────────────────────
-  // For scene cuts, take a slightly shorter window centered on the cut
-  const sceneCandidates = [];
+  // ── B. Sustained energy candidates ───────────────────────────────────
+  // Find runs of seconds where the 10-second rolling average stays elevated
+  let sustainRunStart = -1;
+  for (let i = 0; i <= rmsSamples.length; i++) {
+    const elevated = i < rmsSamples.length && rolling10[i] >= sustainLine + 2;
+    if (elevated && sustainRunStart < 0) {
+      sustainRunStart = i;
+    } else if (!elevated && sustainRunStart >= 0) {
+      const runEnd = i - 1;
+      // Only use runs of at least 8 seconds
+      if (runEnd - sustainRunStart >= 8) {
+        // Find the loudest second in this run
+        let peakIdx = sustainRunStart;
+        for (let k = sustainRunStart; k <= runEnd; k++) {
+          if (rmsSamples[k].rms > rmsSamples[peakIdx].rms) peakIdx = k;
+        }
+        const start = Math.max(0, rmsSamples[sustainRunStart].time - 5);
+        const end   = Math.min(duration, rmsSamples[runEnd].time + 10);
+
+        if (end - start >= minDur) {
+          all.push({
+            start, end,
+            duration: end - start,
+            score: Math.round(intensityOf(rolling10[sustainRunStart]) * 80 + 20),
+            reason: 'Energía sostenida',
+            peakTime: rmsSamples[peakIdx].time,
+          });
+        }
+      }
+      sustainRunStart = -1;
+    }
+  }
+
+  // ── C. High-variance candidates (dynamic, animated moments) ──────────
+  const STD_THRESHOLD = 4; // dB std dev — animated conversation / reactions
+  let varRunStart = -1;
+  for (let i = 0; i <= rmsSamples.length; i++) {
+    const dynamic = i < rmsSamples.length &&
+      std5[i] >= STD_THRESHOLD &&
+      rmsSamples[i].rms >= avg - 5; // must have at least some volume
+    if (dynamic && varRunStart < 0) {
+      varRunStart = i;
+    } else if (!dynamic && varRunStart >= 0) {
+      const runEnd = i - 1;
+      if (runEnd - varRunStart >= 4) {
+        let peakIdx = varRunStart;
+        for (let k = varRunStart; k <= runEnd; k++) {
+          if (rmsSamples[k].rms > rmsSamples[peakIdx].rms) peakIdx = k;
+        }
+        const start = Math.max(0, rmsSamples[varRunStart].time - 5);
+        const end   = Math.min(duration, rmsSamples[runEnd].time + 15);
+
+        if (end - start >= minDur && end - start <= maxDur) {
+          all.push({
+            start, end,
+            duration: end - start,
+            score: Math.min(65, Math.round((std5[varRunStart] / 10) * 65)),
+            reason: 'Momento dinámico',
+            peakTime: rmsSamples[peakIdx].time,
+          });
+        }
+      }
+      varRunStart = -1;
+    }
+  }
+
+  // ── D. Scene cuts → candidates ────────────────────────────────────────
   for (const c of sceneCuts) {
     const start = Math.max(0, c.time - 4);
-    const end = Math.min(duration, c.time + 18);
-    sceneCandidates.push({
-      start,
-      end,
+    const end   = Math.min(duration, c.time + 18);
+    all.push({
+      start, end,
       duration: end - start,
-      score: Math.round(Math.min(100, c.score * 4)), // scdet score ~10-30
+      score: Math.round(Math.min(70, c.score * 3)),
       reason: 'Cambio de escena',
       peakTime: c.time,
     });
   }
 
-  // ── Combine + filter by duration ──────────────────────────────────────
-  const all = [...audioCandidates, ...sceneCandidates].filter(
-    (c) => c.duration >= minDur && c.duration <= maxDur
-  );
+  // ── Filter by duration ────────────────────────────────────────────────
+  const filtered = all.filter((c) => c.duration >= minDur && c.duration <= maxDur);
 
-  // ── Dedup overlapping clips: keep highest score ───────────────────────
-  // Sort by start time, then merge
-  all.sort((a, b) => a.start - b.start);
+  // ── Dedup: sort by start, merge overlaps keeping best score ──────────
+  filtered.sort((a, b) => a.start - b.start);
+
   const deduped = [];
-  for (const c of all) {
+  for (const c of filtered) {
     const last = deduped[deduped.length - 1];
     if (last && c.start < last.end) {
-      // overlaps with previous — keep the one with higher score
-      if (c.score > last.score) deduped[deduped.length - 1] = c;
+      // Overlapping — merge into one, keeping highest score + widest window
+      const mergedStart = Math.min(last.start, c.start);
+      const mergedEnd   = Math.max(last.end, c.end);
+      const merged = {
+        ...(c.score > last.score ? c : last),
+        start:    mergedStart,
+        end:      mergedEnd,
+        duration: mergedEnd - mergedStart,
+      };
+      // If merged duration exceeds maxDur, keep only the better-scored clip's window
+      if (merged.duration > maxDur) {
+        deduped[deduped.length - 1] = c.score > last.score ? c : last;
+      } else {
+        deduped[deduped.length - 1] = merged;
+      }
     } else {
-      deduped.push(c);
+      deduped.push({ ...c });
     }
   }
 
-  // ── Sort by score (high → low) and cap ────────────────────────────────
-  deduped.sort((a, b) => b.score - a.score);
-  const capped = maxClips ? deduped.slice(0, maxClips) : deduped;
+  // Re-filter after merge (duration may have changed)
+  const reDuped = deduped.filter((c) => c.duration >= minDur && c.duration <= maxDur);
 
-  // Re-sort by start time so the user sees them chronologically
+  // ── Sort by score (high → low) and cap ───────────────────────────────
+  reDuped.sort((a, b) => b.score - a.score);
+  const capped = maxClips ? reDuped.slice(0, maxClips) : reDuped;
+
+  // Re-sort chronologically for UI display
   capped.sort((a, b) => a.start - b.start);
 
   return capped;
 }
 
-// ─── 4. Generate thumbnails for review screen ─────────────────────────────
+// ─── 5. Generate thumbnails for review screen ─────────────────────────────
 
 async function generateThumbnail(videoPath, atSeconds, outPath) {
   try {
@@ -270,9 +399,6 @@ async function generateThumbnail(videoPath, atSeconds, outPath) {
   }
 }
 
-/**
- * Generate thumbnails for all candidates (in batches of 4 to limit CPU).
- */
 async function generateAllThumbs(videoPath, candidates, outDir, jobId, onProgress) {
   const BATCH = 4;
   for (let i = 0; i < candidates.length; i += BATCH) {
@@ -291,7 +417,7 @@ async function generateAllThumbs(videoPath, candidates, outDir, jobId, onProgres
   return candidates;
 }
 
-// ─── 5. Main entry: detect best clips ─────────────────────────────────────
+// ─── 6. Main entry: detect best clips ─────────────────────────────────────
 
 /**
  * Full auto-detection pipeline.
@@ -306,7 +432,7 @@ async function generateAllThumbs(videoPath, candidates, outDir, jobId, onProgres
  *   maxClips    {number|null}
  * @param {Function} onEvent  - SSE-style emitter: ({ type, ...data }) => void
  *
- * @returns {Array} candidates (also written to disk)
+ * @returns {Array} candidates
  */
 async function detectClips(videoPath, outDir, jobId, options, onEvent) {
   const {
@@ -321,7 +447,7 @@ async function detectClips(videoPath, outDir, jobId, options, onEvent) {
   onEvent({ type: 'detect-info', message: 'Analizando duración del video...', pct: 2 });
   const duration = await getVideoDuration(videoPath);
 
-  // ── Audio RMS analysis (longest step, ~30-50% of video duration) ─────
+  // ── Audio RMS analysis ────────────────────────────────────────────────
   onEvent({ type: 'detect-info', message: 'Analizando audio (volumen y picos)...', pct: 5 });
   const startedAudio = Date.now();
   const rmsSamples = await analyzeAudioRMS(videoPath, (currentT) => {
@@ -348,7 +474,6 @@ async function detectClips(videoPath, outDir, jobId, options, onEvent) {
   try {
     sceneCuts = await detectSceneChanges(videoPath, profile.sceneThreshold);
   } catch (e) {
-    // Scene detection failure is non-fatal
     onEvent({ type: 'detect-warning', message: 'Detección de escenas falló, usando solo audio.' });
   }
 
@@ -366,7 +491,9 @@ async function detectClips(videoPath, outDir, jobId, options, onEvent) {
   });
 
   if (candidates.length === 0) {
-    throw new Error('No se detectaron clips. Intenta con sensibilidad alta.');
+    throw new Error(
+      'No se detectaron clips. Prueba con sensibilidad "Alta" o verifica que el video tenga audio.'
+    );
   }
 
   // ── Generate thumbnails ───────────────────────────────────────────────
@@ -387,20 +514,24 @@ async function detectClips(videoPath, outDir, jobId, options, onEvent) {
     });
   });
 
-  // Stamp each candidate with an id (1..N) for the UI
+  // Stamp each candidate with an id (1..N)
   candidates.forEach((c, i) => { c.id = i + 1; });
 
   // ── Save candidates JSON ──────────────────────────────────────────────
   const candFile = path.join(outDir, `${jobId}-candidates.json`);
-  fs.writeFileSync(candFile, JSON.stringify({
-    jobId,
-    videoPath,
-    duration,
-    audioStats: { samples: rmsSamples.length, audioMs, sceneCuts: sceneCuts.length },
-    sensitivity,
-    options: { minDur, maxDur, maxClips },
-    candidates,
-  }, null, 2));
+  try {
+    fs.writeFileSync(candFile, JSON.stringify({
+      jobId,
+      videoPath,
+      duration,
+      audioStats: { samples: rmsSamples.length, audioMs, sceneCuts: sceneCuts.length },
+      sensitivity,
+      options: { minDur, maxDur, maxClips },
+      candidates,
+    }, null, 2));
+  } catch (writeErr) {
+    console.warn('[audioAnalyzer] No se pudo guardar candidates JSON:', writeErr.message);
+  }
 
   onEvent({
     type: 'detect-complete',
